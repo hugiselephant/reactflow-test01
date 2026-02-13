@@ -1,5 +1,7 @@
 import { BackgroundVariant } from '@xyflow/react';
-import type { CanvasSettings, InteractionSettings, EdgeSettings, ViewportInfo } from '../types';
+import type { CanvasSettings, InteractionSettings, EdgeSettings, ViewportInfo, CustomNodeTypeDef } from '../types';
+import { Toggle, SliderField, Section } from './SidebarPrimitives';
+import NodeTypeCreator from './NodeTypeCreator';
 
 interface SidebarProps {
   open: boolean;
@@ -11,92 +13,11 @@ interface SidebarProps {
   onEdgeSettingsChange: <K extends keyof EdgeSettings>(key: K, value: EdgeSettings[K]) => void;
   viewport: ViewportInfo;
   onAddNode: (type: string) => void;
-}
-
-function Toggle({
-  label,
-  checked,
-  onChange,
-}: {
-  label: string;
-  checked: boolean;
-  onChange: (v: boolean) => void;
-}) {
-  return (
-    <label className="sb-toggle">
-      <span className="sb-toggle-label">{label}</span>
-      <button
-        className={`sb-toggle-track ${checked ? 'sb-toggle-on' : ''}`}
-        onClick={() => onChange(!checked)}
-        role="switch"
-        aria-checked={checked}
-      >
-        <span className="sb-toggle-thumb" />
-      </button>
-    </label>
-  );
-}
-
-function SliderField({
-  label,
-  value,
-  min,
-  max,
-  step = 1,
-  onChange,
-  unit = '',
-}: {
-  label: string;
-  value: number;
-  min: number;
-  max: number;
-  step?: number;
-  onChange: (v: number) => void;
-  unit?: string;
-}) {
-  return (
-    <label className="sb-slider">
-      <div className="sb-slider-header">
-        <span className="sb-slider-label">{label}</span>
-        <span className="sb-slider-value">
-          {value}
-          {unit}
-        </span>
-      </div>
-      <input
-        type="range"
-        min={min}
-        max={max}
-        step={step}
-        value={value}
-        onChange={(e) => onChange(Number(e.target.value))}
-        className="sb-slider-input"
-      />
-    </label>
-  );
-}
-
-function Section({
-  title,
-  icon,
-  children,
-}: {
-  title: string;
-  icon: React.ReactNode;
-  children: React.ReactNode;
-}) {
-  return (
-    <details className="sb-section" open>
-      <summary className="sb-section-header">
-        <span className="sb-section-icon">{icon}</span>
-        <span className="sb-section-title">{title}</span>
-        <svg className="sb-section-chevron" width="12" height="12" viewBox="0 0 12 12" fill="none">
-          <path d="M3 5l3 3 3-3" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" />
-        </svg>
-      </summary>
-      <div className="sb-section-body">{children}</div>
-    </details>
-  );
+  customTypeDefs: CustomNodeTypeDef[];
+  onCreateTypeDef: (typeDef: CustomNodeTypeDef) => void;
+  onUpdateTypeDef: (typeDef: CustomNodeTypeDef) => void;
+  onDeleteTypeDef: (typeDefId: string) => void;
+  onAddCustomNode: (typeDefId: string) => void;
 }
 
 export default function Sidebar({
@@ -109,6 +30,11 @@ export default function Sidebar({
   onEdgeSettingsChange,
   viewport,
   onAddNode,
+  customTypeDefs,
+  onCreateTypeDef,
+  onUpdateTypeDef,
+  onDeleteTypeDef,
+  onAddCustomNode,
 }: SidebarProps) {
   const bgVariants = [
     { value: BackgroundVariant.Dots, label: 'Dots' },
@@ -291,6 +217,28 @@ export default function Sidebar({
               </button>
             ))}
           </div>
+        </Section>
+
+        {/* Custom Node Types */}
+        <Section
+          title="Node Types"
+          icon={
+            <svg width="14" height="14" viewBox="0 0 14 14" fill="none">
+              <rect x="1" y="1" width="5" height="5" rx="1" stroke="currentColor" strokeWidth="1.3" />
+              <rect x="8" y="1" width="5" height="5" rx="1" stroke="currentColor" strokeWidth="1.3" />
+              <rect x="4.5" y="8" width="5" height="5" rx="1" stroke="currentColor" strokeWidth="1.3" />
+              <line x1="3.5" y1="6" x2="5.5" y2="8" stroke="currentColor" strokeWidth="1" />
+              <line x1="10.5" y1="6" x2="8.5" y2="8" stroke="currentColor" strokeWidth="1" />
+            </svg>
+          }
+        >
+          <NodeTypeCreator
+            typeDefs={customTypeDefs}
+            onCreateType={onCreateTypeDef}
+            onUpdateType={onUpdateTypeDef}
+            onDeleteType={onDeleteTypeDef}
+            onAddNode={onAddCustomNode}
+          />
         </Section>
 
         {/* Viewport Info */}

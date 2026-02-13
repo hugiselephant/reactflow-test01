@@ -1,4 +1,4 @@
-import { useCallback, useState, useRef } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ReactFlow,
   Background,
@@ -9,6 +9,9 @@ import {
   useNodesState,
   useEdgesState,
   useOnViewportChange,
+  useOnSelectionChange,
+  useStoreApi,
+  getNodesBounds,
   BackgroundVariant,
   type OnConnect,
   type Node,
@@ -17,12 +20,32 @@ import {
 import '@xyflow/react/dist/style.css';
 
 import ColorNode from './components/ColorNode';
+import CustomNode from './components/CustomNode';
 import Toolbar from './components/Toolbar';
 import Sidebar from './components/Sidebar';
-import type { CanvasSettings, InteractionSettings, EdgeSettings, ViewportInfo } from './types';
+import { CustomNodeTypeContext } from './context/CustomNodeTypeContext';
+import {
+  loadAutosave,
+  writeAutosave,
+  clearAutosave,
+  loadSlots,
+  saveToSlot,
+  deleteSlot as deleteSlotStorage,
+  overwriteSlot,
+} from './utils/storage';
+import type {
+  CanvasSettings,
+  InteractionSettings,
+  EdgeSettings,
+  ViewportInfo,
+  CustomNodeTypeDef,
+  CustomNodeData,
+  PlaygroundState,
+  SaveSlot,
+} from './types';
 import './App.css';
 
-const nodeTypes = { color: ColorNode };
+const baseNodeTypes = { color: ColorNode };
 
 const initialNodes: Node[] = [
   {
@@ -122,15 +145,35 @@ const defaultEdgeSettings: EdgeSettings = {
 
 let nodeIdCounter = 100;
 
+// Try to restore from autosave
+const autosaved = loadAutosave();
+
 function FlowPlayground() {
-  const [nodes, setNodes, onNodesChange] = useNodesState(initialNodes);
-  const [edges, setEdges, onEdgesChange] = useEdgesState(initialEdges);
-  const [canvas, setCanvas] = useState<CanvasSettings>(defaultCanvas);
-  const [interaction, setInteraction] = useState<InteractionSettings>(defaultInteraction);
-  const [edgeSettings, setEdgeSettings] = useState<EdgeSettings>(defaultEdgeSettings);
+  const [nodes, setNodes, onNodesChange] = useNodesState(autosaved?.nodes ?? initialNodes);
+  const [edges, setEdges, onEdgesChange] = useEdgesState(autosaved?.edges ?? initialEdges);
+  const [canvas, setCanvas] = useState<CanvasSettings>(autosaved?.canvas ?? defaultCanvas);
+  const [interaction, setInteraction] = useState<InteractionSettings>(autosaved?.interaction ?? defaultInteraction);
+  const [edgeSettings, setEdgeSettings] = useState<EdgeSettings>(autosaved?.edgeSettings ?? defaultEdgeSettings);
   const [viewport, setViewport] = useState<ViewportInfo>({ x: 0, y: 0, zoom: 1 });
   const [sidebarOpen, setSidebarOpen] = useState(true);
+  const [customTypeDefs, setCustomTypeDefs] = useState<CustomNodeTypeDef[]>(autosaved?.customTypeDefs ?? []);
+  const [saveSlots, setSaveSlots] = useState<SaveSlot[]>(() => loadSlots());
+  const [saveStatus, setSaveStatus] = useState<'idle' | 'saving' | 'saved'>('idle');
   const reactFlowWrapper = useRef<HTMLDivElement>(null);
+  const autosaveTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const savedTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const isInitialMount = useRef(true);
+
+  // Build dynamic nodeTypes — only changes when type keys are added/removed
+  const typeKeysJoined = customTypeDefs.map((d) => d.typeKey).join(',');
+  const nodeTypes = useMemo(() => {
+    const dynamicTypes: Record<string, typeof CustomNode> = {};
+    for (const def of customTypeDefs) {
+      dynamicTypes[def.typeKey] = CustomNode;
+    }
+    return { ...baseNodeTypes, ...dynamicTypes };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [typeKeysJoined]);
 
   useOnViewportChange({
     onChange: (vp) => setViewport({ x: vp.x, y: vp.y, zoom: vp.zoom }),
@@ -214,12 +257,226 @@ function FlowPlayground() {
     [setNodes, viewport]
   );
 
+  // --- Custom type CRUD ---
+  const onCreateTypeDef = useCallback((typeDef: CustomNodeTypeDef) => {
+    setCustomTypeDefs((prev) => [...prev, typeDef]);
+  }, []);
+
+  const onUpdateTypeDef = useCallback((typeDef: CustomNodeTypeDef) => {
+    setCustomTypeDefs((prev) => prev.map((t) => (t.id === typeDef.id ? typeDef : t)));
+  }, []);
+
+  const onDeleteTypeDef = useCallback(
+    (typeDefId: string) => {
+      setCustomTypeDefs((prev) => {
+        const toDelete = prev.find((t) => t.id === typeDefId);
+        if (toDelete) {
+          setNodes((nds) => nds.filter((n) => n.type !== toDelete.typeKey));
+        }
+        return prev.filter((t) => t.id !== typeDefId);
+      });
+    },
+    [setNodes]
+  );
+
+  const onAddCustomNode = useCallback(
+    (typeDefId: string) => {
+      const typeDef = customTypeDefs.find((t) => t.id === typeDefId);
+      if (!typeDef) return;
+
+      nodeIdCounter++;
+      const id = `${typeDef.typeKey}-${nodeIdCounter}`;
+      const centerX = (-viewport.x + 400) / viewport.zoom;
+      const centerY = (-viewport.y + 300) / viewport.zoom;
+
+      const defaultFields: Record<string, string | boolean> = {};
+      for (const field of typeDef.fields) {
+        defaultFields[field.id] = field.defaultValue;
+      }
+
+      const newNode: Node = {
+        id,
+        type: typeDef.typeKey,
+        position: { x: centerX, y: centerY },
+        data: {
+          typeDefId: typeDef.id,
+          label: `${typeDef.visual.name} ${nodeIdCounter}`,
+          fields: defaultFields,
+        } satisfies CustomNodeData,
+      };
+      setNodes((nds) => [...nds, newNode]);
+    },
+    [setNodes, viewport, customTypeDefs]
+  );
+
+  // --- Selection tracking & Group/Ungroup ---
+  const [selectedNodeIds, setSelectedNodeIds] = useState<string[]>([]);
+  const storeApi = useStoreApi();
+
+  useOnSelectionChange({
+    onChange: ({ nodes: selectedNodes }) => {
+      setSelectedNodeIds(selectedNodes.map((n) => n.id));
+    },
+  });
+
+  const onGroupSelected = useCallback(() => {
+    const selected = nodes.filter((n) => selectedNodeIds.includes(n.id) && n.type !== 'group' && !n.parentId);
+    if (selected.length < 2) return;
+
+    // Get bounds using internal nodes (which have measured dimensions)
+    const { nodeLookup } = storeApi.getState();
+    const internalNodes = selected.map((n) => nodeLookup.get(n.id)!).filter(Boolean);
+    const bounds = getNodesBounds(internalNodes);
+
+    const padding = 30;
+    nodeIdCounter++;
+    const groupId = `group-${nodeIdCounter}`;
+
+    const groupNode: Node = {
+      id: groupId,
+      type: 'group',
+      position: { x: bounds.x - padding, y: bounds.y - padding },
+      data: {},
+      style: {
+        width: bounds.width + padding * 2,
+        height: bounds.height + padding * 2,
+        background: 'rgba(99, 102, 241, 0.08)',
+        border: '1.5px dashed #4f46e5',
+        borderRadius: 12,
+      },
+    };
+
+    setNodes((nds) => {
+      // Insert group node before the children so it renders behind them
+      const updated = nds.map((n) => {
+        if (selectedNodeIds.includes(n.id) && n.type !== 'group' && !n.parentId) {
+          return {
+            ...n,
+            parentId: groupId,
+            extent: 'parent' as const,
+            position: {
+              x: n.position.x - (bounds.x - padding),
+              y: n.position.y - (bounds.y - padding),
+            },
+          };
+        }
+        return n;
+      });
+      return [groupNode, ...updated];
+    });
+  }, [nodes, selectedNodeIds, setNodes, storeApi]);
+
+  const onUngroupSelected = useCallback(() => {
+    const selectedGroups = nodes.filter((n) => selectedNodeIds.includes(n.id) && n.type === 'group');
+    if (selectedGroups.length === 0) return;
+
+    const groupIds = new Set(selectedGroups.map((g) => g.id));
+
+    setNodes((nds) => {
+      const groupMap = new Map(selectedGroups.map((g) => [g.id, g]));
+      return nds
+        .filter((n) => !groupIds.has(n.id)) // remove group nodes
+        .map((n) => {
+          if (n.parentId && groupIds.has(n.parentId)) {
+            const group = groupMap.get(n.parentId)!;
+            return {
+              ...n,
+              parentId: undefined,
+              extent: undefined,
+              position: {
+                x: n.position.x + group.position.x,
+                y: n.position.y + group.position.y,
+              },
+            };
+          }
+          return n;
+        });
+    });
+  }, [nodes, selectedNodeIds, setNodes]);
+
+  // --- Autosave (debounced) ---
+  const getState = useCallback(
+    (): PlaygroundState => ({
+      nodes,
+      edges,
+      canvas,
+      interaction,
+      edgeSettings,
+      customTypeDefs,
+    }),
+    [nodes, edges, canvas, interaction, edgeSettings, customTypeDefs]
+  );
+
+  useEffect(() => {
+    // Skip the very first render (initial load / autosave restore)
+    if (isInitialMount.current) {
+      isInitialMount.current = false;
+      return;
+    }
+
+    // Show "Saving..." immediately on change
+    setSaveStatus('saving');
+    if (savedTimer.current) clearTimeout(savedTimer.current);
+
+    if (autosaveTimer.current) clearTimeout(autosaveTimer.current);
+    autosaveTimer.current = setTimeout(() => {
+      writeAutosave(getState());
+      setSaveStatus('saved');
+      // Fade back to idle after 2s
+      savedTimer.current = setTimeout(() => setSaveStatus('idle'), 2000);
+    }, 800);
+
+    return () => {
+      if (autosaveTimer.current) clearTimeout(autosaveTimer.current);
+    };
+  }, [getState]);
+
+  // --- Save / Load ---
+  const onSaveSlot = useCallback(
+    (name: string) => {
+      const slot = saveToSlot(name, getState());
+      setSaveSlots(loadSlots());
+      return slot;
+    },
+    [getState]
+  );
+
+  const onLoadSlot = useCallback(
+    (slotId: string) => {
+      const slot = saveSlots.find((s) => s.id === slotId);
+      if (!slot) return;
+      const { state } = slot;
+      setNodes(state.nodes);
+      setEdges(state.edges);
+      setCanvas(state.canvas);
+      setInteraction(state.interaction);
+      setEdgeSettings(state.edgeSettings);
+      setCustomTypeDefs(state.customTypeDefs);
+    },
+    [saveSlots, setNodes, setEdges]
+  );
+
+  const onDeleteSlot = useCallback((slotId: string) => {
+    deleteSlotStorage(slotId);
+    setSaveSlots(loadSlots());
+  }, []);
+
+  const onOverwriteSlot = useCallback(
+    (slotId: string) => {
+      overwriteSlot(slotId, getState());
+      setSaveSlots(loadSlots());
+    },
+    [getState]
+  );
+
   const onReset = useCallback(() => {
     setNodes(initialNodes);
     setEdges(initialEdges);
     setCanvas(defaultCanvas);
     setInteraction(defaultInteraction);
     setEdgeSettings(defaultEdgeSettings);
+    setCustomTypeDefs([]);
+    clearAutosave();
   }, [setNodes, setEdges]);
 
   return (
@@ -230,6 +487,15 @@ function FlowPlayground() {
         onReset={onReset}
         sidebarOpen={sidebarOpen}
         onToggleSidebar={() => setSidebarOpen((s) => !s)}
+        selectedNodeIds={selectedNodeIds}
+        onGroupSelected={onGroupSelected}
+        onUngroupSelected={onUngroupSelected}
+        saveSlots={saveSlots}
+        onSaveSlot={onSaveSlot}
+        onLoadSlot={onLoadSlot}
+        onDeleteSlot={onDeleteSlot}
+        onOverwriteSlot={onOverwriteSlot}
+        saveStatus={saveStatus}
       />
       <div className="app-body">
         <Sidebar
@@ -242,49 +508,56 @@ function FlowPlayground() {
           onEdgeSettingsChange={onEdgeSettingsChange}
           viewport={viewport}
           onAddNode={onAddNode}
+          customTypeDefs={customTypeDefs}
+          onCreateTypeDef={onCreateTypeDef}
+          onUpdateTypeDef={onUpdateTypeDef}
+          onDeleteTypeDef={onDeleteTypeDef}
+          onAddCustomNode={onAddCustomNode}
         />
         <div className="canvas-wrapper" ref={reactFlowWrapper} style={{ background: canvas.backgroundColor }}>
-          <ReactFlow
-            nodes={nodes}
-            edges={edges}
-            onNodesChange={onNodesChange}
-            onEdgesChange={onEdgesChange}
-            onConnect={onConnect}
-            nodeTypes={nodeTypes}
-            defaultEdgeOptions={{
-              type: edgeSettings.defaultEdgeType,
-              animated: edgeSettings.animated,
-            }}
-            nodesDraggable={interaction.nodesDraggable}
-            nodesConnectable={interaction.nodesConnectable}
-            elementsSelectable={interaction.elementsSelectable}
-            panOnDrag={interaction.panOnDrag}
-            zoomOnScroll={interaction.zoomOnScroll}
-            minZoom={canvas.minZoom}
-            maxZoom={canvas.maxZoom}
-            snapToGrid={canvas.snapToGrid}
-            snapGrid={[canvas.snapGridSize, canvas.snapGridSize]}
-            deleteKeyCode={interaction.deleteEnabled ? ['Backspace', 'Delete'] : []}
-            fitView
-            fitViewOptions={{ padding: 0.2 }}
-            proOptions={{ hideAttribution: true }}
-            colorMode="dark"
-          >
-            <Background
-              variant={canvas.backgroundVariant}
-              gap={canvas.backgroundGap}
-              color={canvas.backgroundPatternColor}
-            />
-            {canvas.showControls && <Controls position="bottom-right" />}
-            {canvas.showMinimap && (
-              <MiniMap
-                nodeStrokeWidth={3}
-                pannable
-                zoomable
-                style={{ background: '#141520', border: '1px solid #2a2d3e' }}
+          <CustomNodeTypeContext.Provider value={{ typeDefs: customTypeDefs }}>
+            <ReactFlow
+              nodes={nodes}
+              edges={edges}
+              onNodesChange={onNodesChange}
+              onEdgesChange={onEdgesChange}
+              onConnect={onConnect}
+              nodeTypes={nodeTypes}
+              defaultEdgeOptions={{
+                type: edgeSettings.defaultEdgeType,
+                animated: edgeSettings.animated,
+              }}
+              nodesDraggable={interaction.nodesDraggable}
+              nodesConnectable={interaction.nodesConnectable}
+              elementsSelectable={interaction.elementsSelectable}
+              panOnDrag={interaction.panOnDrag}
+              zoomOnScroll={interaction.zoomOnScroll}
+              minZoom={canvas.minZoom}
+              maxZoom={canvas.maxZoom}
+              snapToGrid={canvas.snapToGrid}
+              snapGrid={[canvas.snapGridSize, canvas.snapGridSize]}
+              deleteKeyCode={interaction.deleteEnabled ? ['Backspace', 'Delete'] : []}
+              fitView
+              fitViewOptions={{ padding: 0.2 }}
+              proOptions={{ hideAttribution: true }}
+              colorMode="dark"
+            >
+              <Background
+                variant={canvas.backgroundVariant}
+                gap={canvas.backgroundGap}
+                color={canvas.backgroundPatternColor}
               />
-            )}
-          </ReactFlow>
+              {canvas.showControls && <Controls position="bottom-right" />}
+              {canvas.showMinimap && (
+                <MiniMap
+                  nodeStrokeWidth={3}
+                  pannable
+                  zoomable
+                  style={{ background: '#141520', border: '1px solid #2a2d3e' }}
+                />
+              )}
+            </ReactFlow>
+          </CustomNodeTypeContext.Provider>
         </div>
       </div>
     </div>
